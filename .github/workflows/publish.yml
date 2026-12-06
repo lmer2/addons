@@ -1,0 +1,206 @@
+name: Publish OCI Addons
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      addon:
+        description: Addon target to build and publish (or all)
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - node
+          - claude
+          - codex
+          - pi
+          - agy
+          - chromium
+          - service
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Static & Script Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip && pip install pytest pyyaml
+
+      - name: Run unit tests
+        run: pytest -v tests/
+
+  build:
+    name: Build & Smoke Test (${{ matrix.addon }})
+    needs: [test]
+    if: >-
+      success() && (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.addon == 'all' ||
+        inputs.addon == matrix.addon
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - addon: node
+            cache_bust_arg: NODE_CACHE_BUST
+            needs_node: false
+            smoke_cmd: >-
+              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
+              /opt/smoke-addon/bin/node --version &&
+              /opt/smoke-addon/bin/npm --version
+          - addon: claude
+            cache_bust_arg: CLAUDE_CACHE_BUST
+            needs_node: false
+            smoke_cmd: >-
+              /opt/smoke-addon/bin/claude --version
+          - addon: codex
+            cache_bust_arg: CODEX_CACHE_BUST
+            needs_node: true
+            smoke_cmd: >-
+              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
+              PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" codex --version
+          - addon: pi
+            cache_bust_arg: PI_CACHE_BUST
+            needs_node: true
+            smoke_cmd: >-
+              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
+              PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" pi --version
+          - addon: agy
+            cache_bust_arg: AGY_CACHE_BUST
+            needs_node: false
+            smoke_cmd: >-
+              /opt/smoke-addon/bin/agy --version
+          - addon: chromium
+            cache_bust_arg: CHROMIUM_CACHE_BUST
+            needs_node: true
+            smoke_cmd: >-
+              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
+              bash -eu -c '
+                source /opt/smoke-addon/env.sh
+                test "$PLAYWRIGHT_BROWSERS_PATH" = "/opt/smoke-addon/ms-playwright"
+                test -x /opt/smoke-addon/bin/chromium
+                PATH="/opt/smoke-node/bin:$PATH" node -e "require(\"playwright\")"
+              '
+          - addon: service
+            cache_bust_arg: SERVICE_CACHE_BUST
+            needs_node: false
+            smoke_cmd: >-
+              /opt/smoke-addon/bin/podman --version
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Compute build metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "cache_bust=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache_bust=0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "date_tag=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local addon image for smoke test
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile
+          target: ${{ matrix.addon }}
+          load: true
+          tags: addon-smoke:local
+          build-args: |
+            ${{ matrix.cache_bust_arg }}=${{ steps.meta.outputs.cache_bust }}
+          cache-from: type=gha,scope=${{ matrix.addon }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.addon }}
+
+      - name: Build local node image for runtime smoke test
+        if: ${{ matrix.needs_node }}
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile
+          target: node
+          load: true
+          tags: addon-node-smoke:local
+          build-args: |
+            NODE_CACHE_BUST=${{ steps.meta.outputs.cache_bust }}
+          cache-from: type=gha,scope=node
+
+      - name: Smoke-test relocatable overlay mount on Oracle Linux 9
+        env:
+          NEEDS_NODE: ${{ matrix.needs_node }}
+          SMOKE_CMD: ${{ matrix.smoke_cmd }}
+        run: |
+          rm -rf /tmp/smoke-addon /tmp/smoke-node
+          mkdir -p /tmp/smoke-addon
+          docker rm -f smoke-addon smoke-node >/dev/null 2>&1 || true
+          docker create --name smoke-addon addon-smoke:local /true
+          docker export smoke-addon | tar -xf - -C /tmp/smoke-addon
+          docker rm -f smoke-addon
+
+          mount_args=(-v /tmp/smoke-addon:/opt/smoke-addon:ro)
+          if [ "$NEEDS_NODE" = "true" ]; then
+            mkdir -p /tmp/smoke-node
+            docker create --name smoke-node addon-node-smoke:local /true
+            docker export smoke-node | tar -xf - -C /tmp/smoke-node
+            docker rm -f smoke-node
+            mount_args+=(-v /tmp/smoke-node:/opt/smoke-node:ro)
+          fi
+
+          docker run --rm "${mount_args[@]}" oraclelinux:9-slim-fips sh -eu -c "$SMOKE_CMD"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push addon image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile
+          target: ${{ matrix.addon }}
+          push: true
+          build-args: |
+            ${{ matrix.cache_bust_arg }}=${{ steps.meta.outputs.cache_bust }}
+          cache-from: type=gha,scope=${{ matrix.addon }}
+          tags: |
+            ghcr.io/lmer2/addons/${{ matrix.addon }}:latest
+            ghcr.io/lmer2/addons/${{ matrix.addon }}:${{ steps.meta.outputs.date_tag }}
+            ghcr.io/lmer2/addons/${{ matrix.addon }}:${{ steps.meta.outputs.short_sha }}
