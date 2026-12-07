@@ -135,21 +135,25 @@ jobs:
           NEEDS_NODE: ${{ matrix.needs_node }}
           SMOKE_CMD: ${{ matrix.smoke_cmd }}
         run: |
-          sudo rm -rf /tmp/smoke-addon /tmp/smoke-node
+          sudo rm -rf /tmp/smoke-addon /tmp/smoke-node /tmp/smoke-addon.tar /tmp/smoke-node.tar
           sudo mkdir -p /tmp/smoke-addon
           docker rm -f smoke-addon smoke-node >/dev/null 2>&1 || true
 
           docker create --name smoke-addon addon-smoke:local /true
-          docker export smoke-addon | python3 scripts/check_addon_perms.py
-          docker export smoke-addon | sudo tar -pxf - -C /tmp/smoke-addon
+          docker export -o /tmp/smoke-addon.tar smoke-addon
+          python3 scripts/check_addon_perms.py < /tmp/smoke-addon.tar
+          sudo tar -pxf /tmp/smoke-addon.tar -C /tmp/smoke-addon
+          rm -f /tmp/smoke-addon.tar
           docker rm -f smoke-addon
 
           mount_args=(-v /tmp/smoke-addon:/opt/smoke-addon:ro)
           if [ "$NEEDS_NODE" = "true" ]; then
             sudo mkdir -p /tmp/smoke-node
             docker create --name smoke-node addon-node-smoke:local /true
-            docker export smoke-node | python3 scripts/check_addon_perms.py
-            docker export smoke-node | sudo tar -pxf - -C /tmp/smoke-node
+            docker export -o /tmp/smoke-node.tar smoke-node
+            python3 scripts/check_addon_perms.py < /tmp/smoke-node.tar
+            sudo tar -pxf /tmp/smoke-node.tar -C /tmp/smoke-node
+            rm -f /tmp/smoke-node.tar
             docker rm -f smoke-node
             mount_args+=(-v /tmp/smoke-node:/opt/smoke-node:ro)
           fi
@@ -161,7 +165,10 @@ jobs:
             base_img="smoke-host:local"
           fi
 
-          docker run --rm --user 65534:65534 "${mount_args[@]}" "$base_img" sh -eu -c "$SMOKE_CMD"
+          docker run --rm --user 65534:65534 \
+            --tmpfs /tmp/smoke-home:rw,uid=65534,gid=65534 \
+            -e HOME=/tmp/smoke-home \
+            "${mount_args[@]}" "$base_img" sh -eu -c "$SMOKE_CMD"
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

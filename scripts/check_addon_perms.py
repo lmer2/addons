@@ -11,8 +11,11 @@ _SYNTHETIC_TOP_LEVEL = frozenset({".dockerenv", "dev", "etc", "proc", "sys"})
 
 
 def _normalize(name: str) -> str:
-    cleaned = name.lstrip("./")
-    return cleaned.rstrip("/")
+    cleaned = name
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    return "" if cleaned == "." else cleaned
 
 
 def _is_synthetic(norm: str) -> bool:
@@ -40,6 +43,8 @@ def check_tar_stream(stream: BinaryIO) -> list[str]:
                     errors.append(f"{norm}: file mode {oct(member.mode)} missing a+r")
                 if (member.mode & 0o111) and (member.mode & 0o111) != 0o111:
                     errors.append(f"{norm}: executable mode {oct(member.mode)} missing a+x")
+            else:
+                errors.append(f"{norm}: unsupported tar entry type {member.type!r}")
     if checked == 0:
         errors.append("archive contained zero addon files or directories")
     return errors

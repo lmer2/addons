@@ -457,14 +457,30 @@ def test_publish_workflow_and_matrix_script_structure() -> None:
     assert build_job["strategy"]["fail-fast"] is False
     assert build_job["strategy"]["matrix"] == "${{ fromJSON(needs.test.outputs.matrix) }}"
 
-    # Main-only publish guard and pinned action SHAs (no floating @vN without SHA)
+    # Main-only publish guard, writable smoke-test HOME, and pinned action SHAs
+    login_steps = 0
+    push_steps = 0
+    smoke_steps = 0
     for step in build_job["steps"]:
-        if "Push" in step["name"] or "Log in" in step["name"]:
+        name_lower = step["name"].lower()
+        if "log in" in name_lower:
+            login_steps += 1
             assert "github.ref == 'refs/heads/main'" in step["if"]
             assert "github.event_name != 'pull_request'" in step["if"]
+        if "push" in name_lower:
+            push_steps += 1
+            assert "github.ref == 'refs/heads/main'" in step["if"]
+            assert "github.event_name != 'pull_request'" in step["if"]
+        if name_lower.startswith("smoke-test "):
+            smoke_steps += 1
+            assert "--tmpfs /tmp/smoke-home:rw,uid=65534,gid=65534" in step["run"]
+            assert "HOME=/tmp/smoke-home" in step["run"]
         if "uses" in step:
             ref = step["uses"].split("@", 1)[1].split()[0]
             assert re.fullmatch(r"[0-9a-f]{40}", ref), f"Action not SHA-pinned: {step['uses']}"
+    assert login_steps == 1
+    assert push_steps == 1
+    assert smoke_steps == 1
 
     for job in (test_job, build_job):
         for step in job["steps"]:
@@ -527,7 +543,8 @@ def test_check_addon_perms_detects_missing_world_read_or_exec() -> None:
     # Valid archive (with synthetic docker export dirs ignored)
     ok_tar = make_tar(
         [
-            (".dockerenv", 0o755, b""),
+            (".dockerenv", 0o000, b""),
+            ("./.dockerenv", 0o600, b""),
             ("dev/null", 0o600, b""),
             ("bin", 0o755, None),
             ("bin/tool", 0o755, b"#!/bin/sh\n"),
@@ -536,16 +553,29 @@ def test_check_addon_perms_detects_missing_world_read_or_exec() -> None:
     )
     assert check_addon_perms.check_tar_stream(ok_tar) == []
 
-    # Invalid permissions caught
+    # Invalid permissions caught (including dotfiles under root)
     bad_tar = make_tar(
         [
             ("bin", 0o750, None),
             ("bin/secret", 0o640, b"data"),
             ("bin/tool", 0o754, b"#!/bin/sh\n"),
+            (".hidden", 0o600, b"x"),
         ]
     )
     errs = check_addon_perms.check_tar_stream(bad_tar)
-    assert len(errs) == 3
+    assert len(errs) == 4
     assert any("bin:" in e and "a+rX" in e for e in errs)
     assert any("bin/secret:" in e and "a+r" in e for e in errs)
     assert any("bin/tool:" in e and "a+x" in e for e in errs)
+    assert any(".hidden:" in e and "a+r" in e for e in errs)
+
+    # Archive with only synthetic entries fails empty-payload check
+    synthetic_only_tar = make_tar(
+        [
+            (".dockerenv", 0o000, b""),
+            ("dev/null", 0o600, b""),
+        ]
+    )
+    synth_errs = check_addon_perms.check_tar_stream(synthetic_only_tar)
+    assert len(synth_errs) == 1
+    assert "zero addon files" in synth_errs[0]
