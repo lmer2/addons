@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -16,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 README = REPO_ROOT / "README.md"
 WORKFLOW = REPO_ROOT / ".github/workflows/publish.yml"
+SELECT_MATRIX = REPO_ROOT / "scripts/select_matrix.py"
 
 EXPECTED_ADDONS = (
     "node",
@@ -153,7 +156,7 @@ def test_claude_target_is_vanilla_without_plugins() -> None:
 
 
 def test_public_files_exclude_unused_tools_and_only_use_allowed_hosts() -> None:
-    for path in (CONTAINERFILE, README, WORKFLOW):
+    for path in (CONTAINERFILE, README, WORKFLOW, SELECT_MATRIX):
         content = path.read_text(encoding="utf-8")
         lower = content.lower()
         for token in EXCLUDED_TOOLS:
@@ -340,7 +343,42 @@ def test_publish_workflow_structure() -> None:
     dispatch_options = on_cfg["workflow_dispatch"]["inputs"]["addon"]["options"]
     assert dispatch_options == ["all", *EXPECTED_ADDONS]
 
+    test_job = data["jobs"]["test"]
+    assert test_job["outputs"]["matrix"] == "${{ steps.select.outputs.matrix }}"
+
     build_job = data["jobs"]["build"]
+    assert "if" not in build_job or "matrix." not in str(build_job["if"])
     assert build_job["strategy"]["fail-fast"] is False
-    matrix_addons = [entry["addon"] for entry in build_job["strategy"]["matrix"]["include"]]
-    assert matrix_addons == list(EXPECTED_ADDONS)
+    assert build_job["strategy"]["matrix"] == "${{ fromJSON(needs.test.outputs.matrix) }}"
+
+    base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    all_res = subprocess.run(
+        [sys.executable, str(SELECT_MATRIX)],
+        env={**base_env, "EVENT_NAME": "push", "SELECTED_ADDON": ""},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    prefix = "matrix="
+    assert all_res.stdout.startswith(prefix)
+    all_matrix = json.loads(all_res.stdout[len(prefix) :].strip())
+    assert [entry["addon"] for entry in all_matrix["include"]] == list(EXPECTED_ADDONS)
+
+    single_res = subprocess.run(
+        [sys.executable, str(SELECT_MATRIX)],
+        env={**base_env, "EVENT_NAME": "workflow_dispatch", "SELECTED_ADDON": "claude"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    single_matrix = json.loads(single_res.stdout[len(prefix) :].strip())
+    assert [entry["addon"] for entry in single_matrix["include"]] == ["claude"]
+
+    bad_res = subprocess.run(
+        [sys.executable, str(SELECT_MATRIX)],
+        env={**base_env, "EVENT_NAME": "workflow_dispatch", "SELECTED_ADDON": "bogus"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_res.returncode != 0

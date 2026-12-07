@@ -33,6 +33,8 @@ jobs:
   test:
     name: Static & Script Tests
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -48,68 +50,23 @@ jobs:
       - name: Run unit tests
         run: pytest -v tests/
 
+      - name: Select addon build matrix
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SELECTED_ADDON: ${{ inputs.addon || 'all' }}
+        run: python3 scripts/select_matrix.py >> "$GITHUB_OUTPUT"
+
   build:
     name: Build & Smoke Test (${{ matrix.addon }})
     needs: [test]
-    if: >-
-      success() && (
-        github.event_name != 'workflow_dispatch' ||
-        inputs.addon == 'all' ||
-        inputs.addon == matrix.addon
-      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - addon: node
-            cache_bust_arg: NODE_CACHE_BUST
-            needs_node: false
-            smoke_cmd: >-
-              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
-              /opt/smoke-addon/bin/node --version &&
-              /opt/smoke-addon/bin/npm --version
-          - addon: claude
-            cache_bust_arg: CLAUDE_CACHE_BUST
-            needs_node: false
-            smoke_cmd: >-
-              /opt/smoke-addon/bin/claude --version
-          - addon: codex
-            cache_bust_arg: CODEX_CACHE_BUST
-            needs_node: true
-            smoke_cmd: >-
-              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
-              PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" codex --version
-          - addon: pi
-            cache_bust_arg: PI_CACHE_BUST
-            needs_node: true
-            smoke_cmd: >-
-              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
-              PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" pi --version
-          - addon: agy
-            cache_bust_arg: AGY_CACHE_BUST
-            needs_node: false
-            smoke_cmd: >-
-              /opt/smoke-addon/bin/agy --version
-          - addon: chromium
-            cache_bust_arg: CHROMIUM_CACHE_BUST
-            needs_node: true
-            smoke_cmd: >-
-              microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null &&
-              bash -eu -c '
-                source /opt/smoke-addon/env.sh
-                test "$PLAYWRIGHT_BROWSERS_PATH" = "/opt/smoke-addon/ms-playwright"
-                test -x /opt/smoke-addon/bin/chromium
-                PATH="/opt/smoke-node/bin:$PATH" node -e "require(\"playwright\")"
-              '
-          - addon: service
-            cache_bust_arg: SERVICE_CACHE_BUST
-            needs_node: false
-            smoke_cmd: >-
-              /opt/smoke-addon/bin/podman --version
+      matrix: ${{ fromJSON(needs.test.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
