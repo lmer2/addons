@@ -12,11 +12,7 @@ ADDON_MATRIX = [
         "addon": "node",
         "cache_bust_arg": "NODE_CACHE_BUST",
         "needs_node": False,
-        "smoke_cmd": (
-            "microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null && "
-            "/opt/smoke-addon/bin/node --version && "
-            "/opt/smoke-addon/bin/npm --version"
-        ),
+        "smoke_cmd": 'PATH="/opt/smoke-addon/bin:$PATH" sh -eu -c "node --version && npm --version"',
     },
     {
         "addon": "claude",
@@ -28,19 +24,13 @@ ADDON_MATRIX = [
         "addon": "codex",
         "cache_bust_arg": "CODEX_CACHE_BUST",
         "needs_node": True,
-        "smoke_cmd": (
-            "microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null && "
-            'PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" codex --version'
-        ),
+        "smoke_cmd": 'PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" codex --version',
     },
     {
         "addon": "pi",
         "cache_bust_arg": "PI_CACHE_BUST",
         "needs_node": True,
-        "smoke_cmd": (
-            "microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null && "
-            'PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" pi --version'
-        ),
+        "smoke_cmd": 'PATH="/opt/smoke-node/bin:/opt/smoke-addon/bin:$PATH" pi --version',
     },
     {
         "addon": "agy",
@@ -53,7 +43,6 @@ ADDON_MATRIX = [
         "cache_bust_arg": "CHROMIUM_CACHE_BUST",
         "needs_node": True,
         "smoke_cmd": (
-            "microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null && "
             "bash -eu -c '"
             "source /opt/smoke-addon/env.sh; "
             'test "$PLAYWRIGHT_BROWSERS_PATH" = "/opt/smoke-addon/ms-playwright"; '
@@ -88,10 +77,10 @@ def main() -> int:
     try:
         entries = select_entries(event_name, selected_addon)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        sys.stderr.write(f"error: {exc}\n")
         return 2
     payload = json.dumps({"include": entries}, separators=(",", ":"))
-    print(f"matrix={payload}")
+    sys.stdout.write(f"matrix={payload}\n")
     return 0
 
 

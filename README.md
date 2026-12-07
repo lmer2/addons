@@ -31,7 +31,7 @@ podman run --rm \
   --mount=type=image,src=ghcr.io/lmer2/addons/codex:latest,dst=/opt/addons/codex,rw=false \
   -e PATH="/opt/addons/node/bin:/opt/addons/codex/bin:/usr/local/bin:/usr/bin:/bin" \
   oraclelinux:9-slim-fips \
-  codex --version
+  sh -eu -c 'microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic >/dev/null && codex --version'
 ```
 
 Single self-contained overlays like `claude`, `agy`, and `service` require no extra runtime overlay:
@@ -46,7 +46,7 @@ podman run --rm \
 
 All overlays avoid hardcoding `/opt/addons/<name>` at runtime:
 
-- `chromium` ships relative symlinks (`bin/chromium -> ../ms-playwright/...`) and a relocatable `env.sh` helper that derives the mount root via `BASH_SOURCE[0]`:
+- `chromium` ships relative symlinks (`bin/chromium -> ../ms-playwright/...`) and a relocatable `env.sh` helper that derives the mount root via `BASH_SOURCE[0]` when sourced in bash (falling back to `/opt/addons/chromium` in POSIX `sh`):
 
   ```bash
   podman run --rm \

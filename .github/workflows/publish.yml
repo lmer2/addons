@@ -26,6 +26,10 @@ on:
           - chromium
           - service
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -37,15 +41,15 @@ jobs:
       matrix: ${{ steps.select.outputs.matrix }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip && pip install pytest pyyaml
+        run: python -m pip install --upgrade pip && pip install pytest==9.2.0 pyyaml==6.0.4
 
       - name: Run unit tests
         run: pytest -v tests/
@@ -70,41 +74,51 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Compute build metadata
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.run_id }}
+          CACHE_BUST_ARG: ${{ matrix.cache_bust_arg }}
+          NEEDS_NODE: ${{ matrix.needs_node }}
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "cache_bust=${RUN_ID}" >> "$GITHUB_OUTPUT"
+            cache_bust="${RUN_ID}"
           else
-            echo "cache_bust=0" >> "$GITHUB_OUTPUT"
+            cache_bust="0"
           fi
+          echo "cache_bust=${cache_bust}" >> "$GITHUB_OUTPUT"
           echo "date_tag=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
           echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          {
+            echo "build_args<<EOF"
+            echo "${CACHE_BUST_ARG}=${cache_bust}"
+            if [ "$NEEDS_NODE" = "true" ]; then
+              echo "NODE_CACHE_BUST=${cache_bust}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build local addon image for smoke test
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           file: Containerfile
           target: ${{ matrix.addon }}
           load: true
           tags: addon-smoke:local
-          build-args: |
-            ${{ matrix.cache_bust_arg }}=${{ steps.meta.outputs.cache_bust }}
+          build-args: ${{ steps.meta.outputs.build_args }}
           cache-from: type=gha,scope=${{ matrix.addon }}
           cache-to: type=gha,mode=max,scope=${{ matrix.addon }}
 
       - name: Build local node image for runtime smoke test
         if: ${{ matrix.needs_node }}
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           file: Containerfile
@@ -115,49 +129,57 @@ jobs:
             NODE_CACHE_BUST=${{ steps.meta.outputs.cache_bust }}
           cache-from: type=gha,scope=node
 
-      - name: Smoke-test relocatable overlay mount on Oracle Linux 9
+      - name: Smoke-test relocatable overlay mount on Oracle Linux 9 (non-root)
         env:
+          ADDON: ${{ matrix.addon }}
           NEEDS_NODE: ${{ matrix.needs_node }}
           SMOKE_CMD: ${{ matrix.smoke_cmd }}
         run: |
-          rm -rf /tmp/smoke-addon /tmp/smoke-node
-          mkdir -p /tmp/smoke-addon
+          sudo rm -rf /tmp/smoke-addon /tmp/smoke-node
+          sudo mkdir -p /tmp/smoke-addon
           docker rm -f smoke-addon smoke-node >/dev/null 2>&1 || true
+
           docker create --name smoke-addon addon-smoke:local /true
-          docker export smoke-addon | tar -xf - -C /tmp/smoke-addon
+          docker export smoke-addon | python3 scripts/check_addon_perms.py
+          docker export smoke-addon | sudo tar -pxf - -C /tmp/smoke-addon
           docker rm -f smoke-addon
 
           mount_args=(-v /tmp/smoke-addon:/opt/smoke-addon:ro)
           if [ "$NEEDS_NODE" = "true" ]; then
-            mkdir -p /tmp/smoke-node
+            sudo mkdir -p /tmp/smoke-node
             docker create --name smoke-node addon-node-smoke:local /true
-            docker export smoke-node | tar -xf - -C /tmp/smoke-node
+            docker export smoke-node | python3 scripts/check_addon_perms.py
+            docker export smoke-node | sudo tar -pxf - -C /tmp/smoke-node
             docker rm -f smoke-node
             mount_args+=(-v /tmp/smoke-node:/opt/smoke-node:ro)
           fi
 
-          docker run --rm "${mount_args[@]}" oraclelinux:9-slim-fips sh -eu -c "$SMOKE_CMD"
+          base_img="oraclelinux:9-slim-fips"
+          if [ "$ADDON" = "node" ] || [ "$NEEDS_NODE" = "true" ]; then
+            printf 'FROM oraclelinux:9-slim-fips\nRUN microdnf -y install --setopt=install_weak_deps=0 --nodocs libatomic && microdnf clean all && rm -rf /var/cache/dnf /var/cache/yum\n' \
+              | docker build -t smoke-host:local -
+            base_img="smoke-host:local"
+          fi
+
+          docker run --rm --user 65534:65534 "${mount_args[@]}" "$base_img" sh -eu -c "$SMOKE_CMD"
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push addon image to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: Containerfile
-          target: ${{ matrix.addon }}
-          push: true
-          build-args: |
-            ${{ matrix.cache_bust_arg }}=${{ steps.meta.outputs.cache_bust }}
-          cache-from: type=gha,scope=${{ matrix.addon }}
-          tags: |
-            ghcr.io/lmer2/addons/${{ matrix.addon }}:latest
-            ghcr.io/lmer2/addons/${{ matrix.addon }}:${{ steps.meta.outputs.date_tag }}
-            ghcr.io/lmer2/addons/${{ matrix.addon }}:${{ steps.meta.outputs.short_sha }}
+      - name: Tag and push smoke-tested addon image to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          ADDON: ${{ matrix.addon }}
+          DATE_TAG: ${{ steps.meta.outputs.date_tag }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          for tag in latest "${DATE_TAG}" "${SHORT_SHA}"; do
+            ref="ghcr.io/lmer2/addons/${ADDON}:${tag}"
+            docker tag addon-smoke:local "$ref"
+            docker push "$ref"
+          done

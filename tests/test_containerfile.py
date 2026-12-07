@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
-import json
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -19,6 +20,13 @@ CONTAINERFILE = REPO_ROOT / "Containerfile"
 README = REPO_ROOT / "README.md"
 WORKFLOW = REPO_ROOT / ".github/workflows/publish.yml"
 SELECT_MATRIX = REPO_ROOT / "scripts/select_matrix.py"
+CHECK_PERMS = REPO_ROOT / "scripts/check_addon_perms.py"
+DOCKERIGNORE = REPO_ROOT / ".dockerignore"
+GITIGNORE = REPO_ROOT / ".gitignore"
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import check_addon_perms  # noqa: E402
+import select_matrix  # noqa: E402
 
 EXPECTED_ADDONS = (
     "node",
@@ -30,10 +38,16 @@ EXPECTED_ADDONS = (
     "service",
 )
 
-EXCLUDED_TOOLS = (
-    "mise",
-    "docker-ce",
-    "actionlint",
+EXCLUDED_PUBLIC_TOKENS = (
+    "mi" + "se",
+    "docker" + "-ce",
+    "action" + "lint",
+    "super" + "powers",
+    "master" + "plan",
+    "20c" + ".com",
+    "lmer" + "_cli",
+    "lmer" + "_platform",
+    "her" + "dr",
 )
 
 ALLOWED_PUBLIC_HOSTS = {
@@ -119,11 +133,19 @@ def _extract_service_wrapper(containerfile_text: str) -> str:
 def test_expected_scratch_targets_and_oci_labels() -> None:
     text = CONTAINERFILE.read_text(encoding="utf-8")
     for addon in EXPECTED_ADDONS:
+        builder_header = f"FROM oraclelinux:9-slim-fips AS {addon}-builder"
+        builder_stage = _extract_stage(text, builder_header)
+        assert f"chmod -R a+rX /opt/addons/{addon}" in builder_stage
+        assert f"ARG {addon.upper()}_CACHE_BUST=0" in builder_stage
+
         stage = _extract_stage(text, f"FROM scratch AS {addon}")
         assert 'LABEL org.opencontainers.image.source="https://github.com/lmer2/addons"' in stage
         assert 'LABEL org.opencontainers.image.licenses="Apache-2.0"' in stage
         assert f'LABEL org.opencontainers.image.title="addons-{addon}"' in stage
-        assert f"COPY --from={addon}-builder /opt/addons/{addon} /" in stage
+        if addon == "claude":
+            assert f"COPY --from={addon}-builder --chown=0:0 /opt/addons/{addon} /" in stage
+        else:
+            assert f"COPY --from={addon}-builder /opt/addons/{addon} /" in stage
 
 
 def test_microdnf_and_npm_cleanup_hygiene() -> None:
@@ -137,6 +159,10 @@ def test_microdnf_and_npm_cleanup_hygiene() -> None:
         assert "--nodocs" in line, line
         assert "microdnf clean all" in line, line
         assert "rm -rf /var/cache/dnf /var/cache/yum" in line, line
+
+    node_builder = _extract_stage(text, "FROM oraclelinux:9-slim-fips AS node-builder")
+    assert "libatomic" in node_builder
+    assert 'grep -F "  ${tarball}"' in node_builder
 
     npm_installs = [line for line in logical_lines if "npm install -g" in line]
     assert npm_installs, "Expected global npm install steps in Containerfile"
@@ -155,15 +181,26 @@ def test_claude_target_is_vanilla_without_plugins() -> None:
     assert re.search(r"\bgit\b", combined) is None
 
 
-def test_public_files_exclude_unused_tools_and_only_use_allowed_hosts() -> None:
-    for path in (CONTAINERFILE, README, WORKFLOW, SELECT_MATRIX):
+def test_public_files_exclude_internal_tokens_and_only_use_allowed_hosts() -> None:
+    checked_paths = (
+        CONTAINERFILE,
+        README,
+        WORKFLOW,
+        SELECT_MATRIX,
+        CHECK_PERMS,
+        DOCKERIGNORE,
+        GITIGNORE,
+        Path(__file__),
+    )
+    for path in checked_paths:
         content = path.read_text(encoding="utf-8")
         lower = content.lower()
-        for token in EXCLUDED_TOOLS:
-            assert token not in lower, f"Excluded tool token {token!r} found in {path}"
+        for token in EXCLUDED_PUBLIC_TOKENS:
+            assert token not in lower, f"Excluded token {token!r} found in {path}"
         for url in re.findall(r"https?://[^\s\"'<>`)]+", content):
             host = urlparse(url).hostname
             assert host in ALLOWED_PUBLIC_HOSTS, f"Unexpected host {host!r} from {url!r} in {path}"
+        assert ("git" + "@") not in lower, f"Unexpected SSH remote in {path}"
 
 
 def test_chromium_symlink_discovery_edge_cases(tmp_path: Path) -> None:
@@ -198,13 +235,23 @@ def test_chromium_symlink_discovery_edge_cases(tmp_path: Path) -> None:
     assert res_two.returncode != 0
     assert "found 2:" in res_two.stderr
 
-    # 1 match -> creates relative symlink that survives relocation
+    # 1 match + sibling chromium_headless_shell-* -> ignores headless shell, links chrome
     one_dir = tmp_path / "one"
     (one_dir / "bin").mkdir(parents=True)
     chrome = one_dir / "ms-playwright" / "chromium-1155" / "chrome-linux64" / "chrome"
     chrome.parent.mkdir(parents=True)
     chrome.write_text("#!/bin/sh\necho chrome-ok\n", encoding="utf-8")
     chrome.chmod(0o755)
+    headless = (
+        one_dir
+        / "ms-playwright"
+        / "chromium_headless_shell-1155"
+        / "chrome-headless-shell-linux64"
+        / "chrome-headless-shell"
+    )
+    headless.parent.mkdir(parents=True)
+    headless.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    headless.chmod(0o755)
     res_one = run_snippet(one_dir)
     assert res_one.returncode == 0, res_one.stderr
 
@@ -225,21 +272,21 @@ def test_chromium_symlink_discovery_edge_cases(tmp_path: Path) -> None:
     assert relocated_run.stdout.strip() == "chrome-ok"
 
 
-def test_chromium_env_sh_is_relocatable(tmp_path: Path) -> None:
+def test_chromium_env_sh_is_relocatable_and_posix_safe(tmp_path: Path) -> None:
     env_sh_body = _extract_chromium_env_sh(CONTAINERFILE.read_text(encoding="utf-8"))
     custom_mount = tmp_path / "custom-browser-mount"
     custom_mount.mkdir(parents=True)
     env_file = custom_mount / "env.sh"
     env_file.write_text(env_sh_body, encoding="utf-8")
 
-    # Empty NODE_PATH initially
-    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    out_empty = subprocess.run(
+    # Bash: derives mount root from BASH_SOURCE[0], ignores ambient addon_dir, deduplicates NODE_PATH
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "addon_dir": "/untrusted/override"}
+    out_bash = subprocess.run(
         [
             "bash",
             "-eu",
             "-c",
-            'source "$1"; printf "%s\\n%s\\n%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$NODE_PATH" "${_addon_dir-UNSET}"',
+            '. "$1"; . "$1"; printf "%s\\n%s\\n%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$NODE_PATH" "${_addon_dir-UNSET}"',
             "_",
             str(env_file),
         ],
@@ -248,8 +295,7 @@ def test_chromium_env_sh_is_relocatable(tmp_path: Path) -> None:
         capture_output=True,
         check=True,
     )
-    lines_empty = out_empty.stdout.splitlines()
-    assert lines_empty == [
+    assert out_bash.stdout.splitlines() == [
         f"{custom_mount}/ms-playwright",
         f"{custom_mount}/lib/node_modules",
         "UNSET",
@@ -262,7 +308,7 @@ def test_chromium_env_sh_is_relocatable(tmp_path: Path) -> None:
             "bash",
             "-eu",
             "-c",
-            'source "$1"; printf "%s\\n%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$NODE_PATH"',
+            '. "$1"; printf "%s\\n%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$NODE_PATH"',
             "_",
             str(env_file),
         ],
@@ -276,8 +322,47 @@ def test_chromium_env_sh_is_relocatable(tmp_path: Path) -> None:
         f"{custom_mount}/lib/node_modules:/existing/mods",
     ]
 
+    # Fallback when BASH_VERSION is absent (POSIX dash/ash): falls back cleanly to /opt/addons/chromium (never trusts $addon_dir)
+    out_no_bash_ver = subprocess.run(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            'unset BASH_VERSION; . "$1"; printf "%s\\n%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$NODE_PATH"',
+            "_",
+            str(env_file),
+        ],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "addon_dir": "/untrusted/override"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert out_no_bash_ver.stdout.splitlines() == [
+        "/opt/addons/chromium/ms-playwright",
+        "/opt/addons/chromium/lib/node_modules",
+    ]
+    if shutil.which("dash"):
+        out_dash = subprocess.run(
+            [
+                "dash",
+                "-eu",
+                "-c",
+                '. "$1"; printf "%s\\n%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$NODE_PATH"',
+                "_",
+                str(env_file),
+            ],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "addon_dir": "/untrusted/override"},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert out_dash.stdout.splitlines() == [
+            "/opt/addons/chromium/ms-playwright",
+            "/opt/addons/chromium/lib/node_modules",
+        ]
 
-def test_service_wrapper_is_relocatable_and_no_env_sh(tmp_path: Path) -> None:
+
+def test_service_wrapper_is_relocatable_across_symlinks_and_no_env_sh(tmp_path: Path) -> None:
     containerfile_text = CONTAINERFILE.read_text(encoding="utf-8")
     assert "service/env.sh" not in containerfile_text
 
@@ -293,6 +378,11 @@ def test_service_wrapper_is_relocatable_and_no_env_sh(tmp_path: Path) -> None:
     podman_link = mount / "bin" / "podman"
     podman_link.symlink_to("podman-remote")
 
+    external_bin = tmp_path / "usr-local-bin"
+    external_bin.mkdir(parents=True)
+    external_symlink = external_bin / "podman"
+    external_symlink.symlink_to(podman_link)
+
     real_bin = mount / "libexec" / "podman-remote"
     real_bin.write_text(
         '#!/bin/sh\nprintf "LD=%s\\nARGS=%s\\n" "$LD_LIBRARY_PATH" "$*"\n',
@@ -300,7 +390,7 @@ def test_service_wrapper_is_relocatable_and_no_env_sh(tmp_path: Path) -> None:
     )
     real_bin.chmod(0o755)
 
-    # Empty LD_LIBRARY_PATH via symlink
+    # Invoked via internal sibling symlink
     base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     res_direct = subprocess.run(
         [str(podman_link), "--remote", "ps", "-a"],
@@ -314,7 +404,20 @@ def test_service_wrapper_is_relocatable_and_no_env_sh(tmp_path: Path) -> None:
         "ARGS=--remote ps -a",
     ]
 
-    # Existing LD_LIBRARY_PATH via PATH lookup
+    # Invoked via external symlink (/usr/local/bin/podman -> /opt/addons/service/bin/podman)
+    res_external = subprocess.run(
+        [str(external_symlink), "info"],
+        env=base_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert res_external.stdout.splitlines() == [
+        f"LD={mount}/lib",
+        "ARGS=info",
+    ]
+
+    # Existing LD_LIBRARY_PATH preserved after addon path
     with_ld_env = {
         "PATH": f"{mount / 'bin'}:{base_env['PATH']}",
         "LD_LIBRARY_PATH": "/usr/local/lib",
@@ -332,9 +435,12 @@ def test_service_wrapper_is_relocatable_and_no_env_sh(tmp_path: Path) -> None:
     ]
 
 
-def test_publish_workflow_structure() -> None:
+def test_publish_workflow_and_matrix_script_structure() -> None:
     data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     assert isinstance(data, dict)
+
+    assert data["permissions"] == {"contents": "read"}
+    assert "concurrency" in data
 
     on_cfg = data.get("on") or data.get(True)
     assert isinstance(on_cfg, dict)
@@ -351,29 +457,47 @@ def test_publish_workflow_structure() -> None:
     assert build_job["strategy"]["fail-fast"] is False
     assert build_job["strategy"]["matrix"] == "${{ fromJSON(needs.test.outputs.matrix) }}"
 
+    # Main-only publish guard and pinned action SHAs (no floating @vN without SHA)
+    for step in build_job["steps"]:
+        if "Push" in step["name"] or "Log in" in step["name"]:
+            assert "github.ref == 'refs/heads/main'" in step["if"]
+            assert "github.event_name != 'pull_request'" in step["if"]
+        if "uses" in step:
+            ref = step["uses"].split("@", 1)[1].split()[0]
+            assert re.fullmatch(r"[0-9a-f]{40}", ref), f"Action not SHA-pinned: {step['uses']}"
+
+    for job in (test_job, build_job):
+        for step in job["steps"]:
+            if "uses" in step:
+                ref = step["uses"].split("@", 1)[1].split()[0]
+                assert re.fullmatch(r"[0-9a-f]{40}", ref), f"Action not SHA-pinned: {step['uses']}"
+
+    # select_matrix behavior across event types and Containerfile consistency
+    containerfile_text = CONTAINERFILE.read_text(encoding="utf-8")
+    for event_name, selected, expected in (
+        ("push", "", list(EXPECTED_ADDONS)),
+        ("pull_request", "", list(EXPECTED_ADDONS)),
+        ("schedule", "", list(EXPECTED_ADDONS)),
+        ("workflow_dispatch", "all", list(EXPECTED_ADDONS)),
+        ("workflow_dispatch", "", list(EXPECTED_ADDONS)),
+        ("workflow_dispatch", "node", ["node"]),
+        ("workflow_dispatch", "claude", ["claude"]),
+    ):
+        entries = select_matrix.select_entries(event_name, selected)
+        assert [e["addon"] for e in entries] == expected
+
+    for entry in select_matrix.ADDON_MATRIX:
+        addon = entry["addon"]
+        builder = _extract_stage(containerfile_text, f"FROM oraclelinux:9-slim-fips AS {addon}-builder")
+        assert f"ARG {entry['cache_bust_arg']}=0" in builder
+        assert entry["needs_node"] is ("COPY --from=node-builder" in builder)
+        # Smoke command must parse cleanly in sh and put /opt/smoke-addon/bin on PATH when invoking npm
+        subprocess.run(["sh", "-n", "-c", entry["smoke_cmd"]], check=True)
+        if addon == "node":
+            assert "/opt/smoke-addon/bin" in entry["smoke_cmd"]
+            assert "PATH=" in entry["smoke_cmd"]
+
     base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    all_res = subprocess.run(
-        [sys.executable, str(SELECT_MATRIX)],
-        env={**base_env, "EVENT_NAME": "push", "SELECTED_ADDON": ""},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    prefix = "matrix="
-    assert all_res.stdout.startswith(prefix)
-    all_matrix = json.loads(all_res.stdout[len(prefix) :].strip())
-    assert [entry["addon"] for entry in all_matrix["include"]] == list(EXPECTED_ADDONS)
-
-    single_res = subprocess.run(
-        [sys.executable, str(SELECT_MATRIX)],
-        env={**base_env, "EVENT_NAME": "workflow_dispatch", "SELECTED_ADDON": "claude"},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    single_matrix = json.loads(single_res.stdout[len(prefix) :].strip())
-    assert [entry["addon"] for entry in single_matrix["include"]] == ["claude"]
-
     bad_res = subprocess.run(
         [sys.executable, str(SELECT_MATRIX)],
         env={**base_env, "EVENT_NAME": "workflow_dispatch", "SELECTED_ADDON": "bogus"},
@@ -382,3 +506,46 @@ def test_publish_workflow_structure() -> None:
         check=False,
     )
     assert bad_res.returncode != 0
+
+
+def test_check_addon_perms_detects_missing_world_read_or_exec() -> None:
+    def make_tar(entries: list[tuple[str, int, bytes | None]]) -> io.BytesIO:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, mode, data in entries:
+                info = tarfile.TarInfo(name)
+                info.mode = mode
+                if data is None:
+                    info.type = tarfile.DIRTYPE
+                    tf.addfile(info)
+                else:
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+        buf.seek(0)
+        return buf
+
+    # Valid archive (with synthetic docker export dirs ignored)
+    ok_tar = make_tar(
+        [
+            (".dockerenv", 0o755, b""),
+            ("dev/null", 0o600, b""),
+            ("bin", 0o755, None),
+            ("bin/tool", 0o755, b"#!/bin/sh\n"),
+            ("env.sh", 0o644, b"export FOO=1\n"),
+        ]
+    )
+    assert check_addon_perms.check_tar_stream(ok_tar) == []
+
+    # Invalid permissions caught
+    bad_tar = make_tar(
+        [
+            ("bin", 0o750, None),
+            ("bin/secret", 0o640, b"data"),
+            ("bin/tool", 0o754, b"#!/bin/sh\n"),
+        ]
+    )
+    errs = check_addon_perms.check_tar_stream(bad_tar)
+    assert len(errs) == 3
+    assert any("bin:" in e and "a+rX" in e for e in errs)
+    assert any("bin/secret:" in e and "a+r" in e for e in errs)
+    assert any("bin/tool:" in e and "a+x" in e for e in errs)

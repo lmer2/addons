@@ -19,6 +19,7 @@ RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
         curl \
         tar \
         xz \
+        libatomic \
         ca-certificates && \
     microdnf clean all && \
     rm -rf /var/cache/dnf /var/cache/yum
@@ -36,7 +37,7 @@ RUN set -eu; \
     tarball="$(awk -v a="$node_arch" '$2 ~ ("^node-v[0-9.]+-linux-" a "\\.tar\\.xz$") {print $2; exit}' /tmp/SHASUMS256.txt)"; \
     test -n "$tarball"; \
     curl -fsSL "${base_url}/${tarball}" -o "/tmp/${tarball}"; \
-    grep "  ${tarball}\$" /tmp/SHASUMS256.txt | (cd /tmp && sha256sum -c -); \
+    grep -F "  ${tarball}" /tmp/SHASUMS256.txt | (cd /tmp && sha256sum -c -); \
     mkdir -p /opt/addons/node; \
     tar -xJf "/tmp/${tarball}" -C /opt/addons/node --strip-components=1; \
     rm -rf "/tmp/${tarball}" /tmp/SHASUMS256.txt \
@@ -72,8 +73,9 @@ ENV HOME=/home/developer
 ENV PATH="/home/developer/.local/bin:${PATH}"
 
 RUN echo "CLAUDE_CACHE_BUST=${CLAUDE_CACHE_BUST}" >/dev/null && \
-    curl -fsSL https://claude.ai/install.sh | bash && \
-    rm -rf /home/developer/.cache/claude /home/developer/.claude/downloads && \
+    curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh && \
+    bash /tmp/install-claude.sh && \
+    rm -rf /tmp/install-claude.sh /home/developer/.cache/claude /home/developer/.claude/downloads && \
     cp -L /home/developer/.local/bin/claude /opt/addons/claude/bin/claude && \
     chmod -R a+rX /opt/addons/claude && \
     test -x /opt/addons/claude/bin/claude
@@ -82,7 +84,7 @@ FROM scratch AS claude
 LABEL org.opencontainers.image.source="https://github.com/lmer2/addons"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.title="addons-claude"
-COPY --from=claude-builder /opt/addons/claude /
+COPY --from=claude-builder --chown=0:0 /opt/addons/claude /
 
 # ------------------------------------------------------------------------------
 # Addon: codex (OpenAI Codex CLI; depends on `node` addon at runtime)
@@ -155,7 +157,9 @@ RUN microdnf -y install --setopt=install_weak_deps=0 --nodocs \
 
 RUN set -eu; \
     echo "AGY_CACHE_BUST=${AGY_CACHE_BUST}" >/dev/null; \
-    curl -fsSL https://antigravity.google/cli/install.sh | bash; \
+    curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/install-agy.sh; \
+    bash /tmp/install-agy.sh; \
+    rm -f /tmp/install-agy.sh; \
     mkdir -p /opt/addons/agy/bin; \
     if [ -x /root/.local/bin/agy ]; then \
         cp -L /root/.local/bin/agy /opt/addons/agy/bin/agy; \
@@ -214,12 +218,15 @@ RUN set -eu; \
 
 RUN cat <<'EOF' > /opt/addons/chromium/env.sh
 _addon_dir=""
-if [ -n "${BASH_SOURCE[0]:-}" ]; then
-    _addon_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${BASH_VERSION:-}" ]; then
+    eval '_addon_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"'
 fi
-_addon_dir="${_addon_dir:-${addon_dir:-/opt/addons/chromium}}"
+_addon_dir="${_addon_dir:-/opt/addons/chromium}"
 export PLAYWRIGHT_BROWSERS_PATH="${_addon_dir}/ms-playwright"
-export NODE_PATH="${_addon_dir}/lib/node_modules${NODE_PATH:+:$NODE_PATH}"
+case ":${NODE_PATH:-}:" in
+    *":${_addon_dir}/lib/node_modules:"*) ;;
+    *) export NODE_PATH="${_addon_dir}/lib/node_modules${NODE_PATH:+:$NODE_PATH}" ;;
+esac
 unset _addon_dir
 EOF
 
@@ -262,7 +269,8 @@ RUN set -eu; \
         cp -L /usr/bin/podman-remote /opt/addons/service/libexec/podman-remote; \
         printf '%s\n' \
             '#!/bin/sh' \
-            '_dir="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"' \
+            '_self="$(readlink -f -- "$0" 2>/dev/null || printf "%s" "$0")"' \
+            '_dir="$(CDPATH= cd -- "$(dirname -- "$_self")/.." && pwd)"' \
             'exec env LD_LIBRARY_PATH="${_dir}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "${_dir}/libexec/podman-remote" "$@"' \
             > /opt/addons/service/bin/podman-remote; \
         chmod +x /opt/addons/service/bin/podman-remote; \
